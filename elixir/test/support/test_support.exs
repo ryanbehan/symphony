@@ -43,6 +43,9 @@ defmodule SymphonyElixir.TestSupport do
           Application.delete_env(:symphony_elixir, :server_port_override)
           Application.delete_env(:symphony_elixir, :memory_tracker_issues)
           Application.delete_env(:symphony_elixir, :memory_tracker_recipient)
+          Application.delete_env(:symphony_elixir, :linear_client_module)
+          Application.delete_env(:symphony_elixir, :github_client_module)
+          Application.delete_env(:symphony_elixir, :github_request_fun)
           File.rm_rf(workflow_root)
         end)
 
@@ -70,11 +73,8 @@ defmodule SymphonyElixir.TestSupport do
   def restore_env(key, value), do: System.put_env(key, value)
 
   def stop_default_http_server do
-    case Enum.find(Supervisor.which_children(SymphonyElixir.Supervisor), fn
-           {SymphonyElixir.HttpServer, _pid, _type, _modules} -> true
-           _child -> false
-         end) do
-      {SymphonyElixir.HttpServer, pid, _type, _modules} when is_pid(pid) ->
+    case default_http_server_pid() do
+      pid when is_pid(pid) ->
         :ok = Supervisor.terminate_child(SymphonyElixir.Supervisor, SymphonyElixir.HttpServer)
 
         if Process.alive?(pid) do
@@ -88,14 +88,28 @@ defmodule SymphonyElixir.TestSupport do
     end
   end
 
+  defp default_http_server_pid do
+    with supervisor when not is_nil(supervisor) <- Process.whereis(SymphonyElixir.Supervisor),
+         {SymphonyElixir.HttpServer, pid, _type, _modules} when is_pid(pid) <-
+           Enum.find(Supervisor.which_children(supervisor), fn
+             {SymphonyElixir.HttpServer, _pid, _type, _modules} -> true
+             _child -> false
+           end) do
+      pid
+    else
+      _ -> nil
+    end
+  end
+
   defp workflow_content(overrides) do
     config =
       Keyword.merge(
         [
           tracker_kind: "linear",
-          tracker_endpoint: "https://api.linear.app/graphql",
+          tracker_endpoint: nil,
           tracker_api_token: "token",
           tracker_project_slug: "project",
+          tracker_plugin_config: %{},
           tracker_assignee: nil,
           tracker_active_states: ["Todo", "In Progress"],
           tracker_terminal_states: ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"],
@@ -133,6 +147,7 @@ defmodule SymphonyElixir.TestSupport do
     tracker_endpoint = Keyword.get(config, :tracker_endpoint)
     tracker_api_token = Keyword.get(config, :tracker_api_token)
     tracker_project_slug = Keyword.get(config, :tracker_project_slug)
+    tracker_plugin_config = Keyword.get(config, :tracker_plugin_config)
     tracker_assignee = Keyword.get(config, :tracker_assignee)
     tracker_active_states = Keyword.get(config, :tracker_active_states)
     tracker_terminal_states = Keyword.get(config, :tracker_terminal_states)
@@ -171,6 +186,7 @@ defmodule SymphonyElixir.TestSupport do
         "  endpoint: #{yaml_value(tracker_endpoint)}",
         "  api_key: #{yaml_value(tracker_api_token)}",
         "  project_slug: #{yaml_value(tracker_project_slug)}",
+        "  plugin_config: #{yaml_value(tracker_plugin_config)}",
         "  assignee: #{yaml_value(tracker_assignee)}",
         "  active_states: #{yaml_value(tracker_active_states)}",
         "  terminal_states: #{yaml_value(tracker_terminal_states)}",

@@ -6,9 +6,9 @@ Purpose: Define a service that orchestrates coding agents to get project work do
 
 ## 1. Problem Statement
 
-Symphony is a long-running automation service that continuously reads work from an issue tracker
-(Linear in this specification version), creates an isolated workspace for each issue, and runs a
-coding agent session for that issue inside the workspace.
+Symphony is a long-running automation service that continuously reads work from a configured issue
+tracker plugin, creates an isolated workspace for each issue, and runs a coding agent session for
+that issue inside the workspace.
 
 The service solves four operational problems:
 
@@ -119,15 +119,15 @@ Symphony is easiest to port when kept in these layers:
 4. `Execution Layer` (workspace + agent subprocess)
    - Filesystem lifecycle, workspace preparation, coding-agent protocol.
 
-5. `Integration Layer` (Linear adapter)
-   - API calls and normalization for tracker data.
+5. `Integration Layer` (tracker plugin / adapter)
+   - API calls, provider-specific query construction, and normalization for tracker data.
 
 6. `Observability Layer` (logs + optional status surface)
    - Operator visibility into orchestrator and agent behavior.
 
 ### 3.3 External Dependencies
 
-- Issue tracker API (Linear for `tracker.kind: linear` in this specification version).
+- Issue tracker API selected by the configured tracker plugin.
 - Local filesystem for workspaces and logs.
 - Optional workspace population tooling (for example Git CLI, if used).
 - Coding-agent executable that supports JSON-RPC-like app-server mode over stdio.
@@ -342,15 +342,41 @@ Fields:
 
 - `kind` (string)
   - Required for dispatch.
-  - Current supported value: `linear`
+  - Selects the tracker plugin.
+  - Built-in profiles defined by this spec: `linear`, `github`, `jira_cloud`.
+  - Implementations may support additional custom plugin identifiers.
 - `endpoint` (string)
-  - Default for `tracker.kind == "linear"`: `https://api.linear.app/graphql`
-- `api_key` (string)
-  - May be a literal token or `$VAR_NAME`.
-  - Canonical environment variable for `tracker.kind == "linear"`: `LINEAR_API_KEY`.
-  - If `$VAR_NAME` resolves to an empty string, treat the key as missing.
-- `project_slug` (string)
-  - Required for dispatch when `tracker.kind == "linear"`.
+  - Provider-specific default when omitted.
+  - Built-in defaults:
+    - `linear` -> `https://api.linear.app/graphql`
+    - `github` -> `https://api.github.com`
+    - `jira_cloud` -> use `tracker.plugin_config.site_url` as the base URL
+- `auth` (object)
+  - Required for dispatch unless the selected plugin documents an alternate auth-discovery
+    mechanism.
+  - All string values may be literals or `$VAR_NAME`.
+  - If a `$VAR_NAME` resolves to an empty string, treat that field as missing.
+  - Built-in provider conventions:
+    - `linear` -> `{type: bearer, token: $LINEAR_API_KEY}`
+    - `github` -> `{type: bearer, token: $GITHUB_TOKEN}` or another documented GitHub token shape
+    - `jira_cloud` -> `{type: basic, username: $JIRA_EMAIL, password: $JIRA_API_TOKEN}` or a
+      documented bearer/OAuth token shape
+- `plugin_config` (object)
+  - Provider-specific configuration for issue selection, refresh, optional blocker discovery, and
+    optional writeback behavior.
+  - Required fields depend on the selected plugin.
+- `state_source` (object, optional)
+  - Provider-specific source of the workflow state surfaced as normalized `issue.state`.
+  - Built-in provider conventions:
+    - `linear` -> implicit issue state
+    - `jira_cloud` -> implicit issue status unless overridden by the plugin
+    - `github` -> `{type: issue_state}` by default (`open` / `closed`)
+    - `github` may instead use `{type: project_v2_field, project_number: <int>, field_name: "Status"}`
+      when the workflow requires more than `open` / `closed`
+- `transition_map` (map, optional)
+  - Maps normalized workflow state names to provider-specific transition descriptors when the
+    tracker API requires IDs or option names that differ from the normalized state string.
+  - Example uses: Jira transition IDs/names, GitHub Projects v2 single-select option IDs.
 - `active_states` (list of strings)
   - Default: `Todo`, `In Progress`
 - `terminal_states` (list of strings)
@@ -464,7 +490,7 @@ Template input variables:
 Fallback prompt behavior:
 
 - If the workflow prompt body is empty, the runtime may use a minimal default prompt
-  (`You are working on an issue from Linear.`).
+  (`You are working on an issue from the configured tracker.`).
 - Workflow file read/parse failures are configuration/validation errors and should not silently fall
   back to a prompt.
 
@@ -543,18 +569,21 @@ Validation checks:
 
 - Workflow file can be loaded and parsed.
 - `tracker.kind` is present and supported.
-- `tracker.api_key` is present after `$` resolution.
-- `tracker.project_slug` is present when required by the selected tracker kind.
+- `tracker.auth` is present after `$` resolution.
+- `tracker.plugin_config` contains the fields required by the selected tracker kind.
+- `tracker.state_source` is valid when the selected tracker kind requires explicit configuration.
 - `codex.command` is present and non-empty.
 
 ### 6.4 Config Fields Summary (Cheat Sheet)
 
 This section is intentionally redundant so a coding agent can implement the config layer quickly.
 
-- `tracker.kind`: string, required, currently `linear`
-- `tracker.endpoint`: string, default `https://api.linear.app/graphql` when `tracker.kind=linear`
-- `tracker.api_key`: string or `$VAR`, canonical env `LINEAR_API_KEY` when `tracker.kind=linear`
-- `tracker.project_slug`: string, required when `tracker.kind=linear`
+- `tracker.kind`: string, required, built-in profiles `linear`, `github`, `jira_cloud`
+- `tracker.endpoint`: string, provider-specific default when omitted
+- `tracker.auth`: object containing provider-specific auth fields, with `$VAR` indirection support
+- `tracker.plugin_config`: object containing provider-specific selector / lookup / writeback config
+- `tracker.state_source`: object, optional; provider-specific state source override
+- `tracker.transition_map`: map, optional; provider-specific transition descriptors keyed by normalized state name
 - `tracker.active_states`: list of strings, default `["Todo", "In Progress"]`
 - `tracker.terminal_states`: list of strings, default `["Closed", "Cancelled", "Canceled", "Duplicate", "Done"]`
 - `polling.interval_ms`: integer, default `30000`
@@ -1062,42 +1091,49 @@ Unsupported dynamic tool calls:
 Optional client-side tool extension:
 
 - An implementation may expose a limited set of client-side tools to the app-server session.
-- Current optional standardized tool: `linear_graphql`.
+- Current optional standardized tool: `tracker_api`.
+- Legacy/provider-specific tools such as `linear_graphql` may still be shipped, but new ports
+  should prefer the generic tracker extension below.
 - If implemented, supported tools should be advertised to the app-server session during startup
   using the protocol mechanism supported by the targeted Codex app-server version.
 - Unsupported tool names should still return a failure result and continue the session.
 
-`linear_graphql` extension contract:
+`tracker_api` extension contract:
 
-- Purpose: execute a raw GraphQL query or mutation against Linear using Symphony's configured
-  tracker auth for the current session.
-- Availability: only meaningful when `tracker.kind == "linear"` and valid Linear auth is configured.
+- Purpose: execute a limited provider-aware tracker operation using Symphony's configured tracker
+  auth for the current session.
+- Availability: only meaningful when a supported tracker plugin and valid tracker auth are
+  configured.
 - Preferred input shape:
 
   ```json
   {
-    "query": "single GraphQL query or mutation document",
-    "variables": {
-      "optional": "graphql variables object"
+    "operation": "get_issue",
+    "arguments": {
+      "id": "provider-specific issue id or key"
     }
   }
   ```
 
-- `query` must be a non-empty string.
-- `query` must contain exactly one GraphQL operation.
-- `variables` is optional and, when present, must be a JSON object.
-- Implementations may additionally accept a raw GraphQL query string as shorthand input.
-- Execute one GraphQL operation per tool call.
-- If the provided document contains multiple operations, reject the tool call as invalid input.
-- `operationName` selection is intentionally out of scope for this extension.
-- Reuse the configured Linear endpoint and auth from the active Symphony workflow/runtime config; do
-  not require the coding agent to read raw tokens from disk.
+- `operation` must be a non-empty string.
+- `arguments` is optional and, when present, must be a JSON object.
+- Implementations should advertise the exact supported operations in the tool schema they expose to
+  the agent session.
+- Recommended portable operations:
+  - `get_issue`
+  - `search_issues`
+  - `add_comment`
+  - `list_transitions`
+  - `transition_issue`
+- Implementations may expose provider-specific operations if clearly documented by the tool schema.
+- Reuse the configured tracker endpoint and auth from the active Symphony workflow/runtime config;
+  do not require the coding agent to read raw tokens from disk.
 - Tool result semantics:
-  - transport success + no top-level GraphQL `errors` -> `success=true`
-  - top-level GraphQL `errors` present -> `success=false`, but preserve the GraphQL response body
-    for debugging
+  - transport success + provider success response -> `success=true`
+  - provider-level validation or API errors -> `success=false`, but preserve the provider response
+    body for debugging when safe
   - invalid input, missing auth, or transport failure -> `success=false` with an error payload
-- Return the GraphQL response or error payload as structured tool output that the model can inspect
+- Return the provider response or error payload as structured tool output that the model can inspect
   in-session.
 
 Illustrative responses (equivalent payload shapes are acceptable if they preserve the same outcome):
@@ -1150,14 +1186,14 @@ Note:
 
 - Workspaces are intentionally preserved after successful runs.
 
-## 11. Issue Tracker Integration Contract (Linear-Compatible)
+## 11. Issue Tracker Integration Contract (Pluggable)
 
 ### 11.1 Required Operations
 
 An implementation must support these tracker adapter operations:
 
 1. `fetch_candidate_issues()`
-   - Return issues in configured active states for a configured project.
+   - Return issues in configured active states for the configured provider selection scope.
 
 2. `fetch_issues_by_states(state_names)`
    - Used for startup terminal cleanup.
@@ -1165,14 +1201,21 @@ An implementation must support these tracker adapter operations:
 3. `fetch_issue_states_by_ids(issue_ids)`
    - Used for active-run reconciliation.
 
-### 11.2 Query Semantics (Linear)
+Optional operations, if the implementation exposes tracker writes through `tracker_api` or another
+first-class adapter surface:
 
-Linear-specific requirements for `tracker.kind == "linear"`:
+- `create_comment(issue_id, body)`
+- `list_transitions(issue_id)` or equivalent provider capability discovery
+- `update_issue_state(issue_id, target_state)`
+
+### 11.2 Built-In Provider Profiles
+
+Linear profile requirements for `tracker.kind == "linear"`:
 
 - `tracker.kind == "linear"`
 - GraphQL endpoint (default `https://api.linear.app/graphql`)
 - Auth token sent in `Authorization` header
-- `tracker.project_slug` maps to Linear project `slugId`
+- `tracker.plugin_config.project_slug` maps to Linear project `slugId`
 - Candidate issue query filters project using `project: { slugId: { eq: $projectSlug } }`
 - Issue-state refresh query uses GraphQL issue IDs with variable type `[ID!]`
 - Pagination required for candidate issues
@@ -1184,8 +1227,43 @@ Important:
 - Linear GraphQL schema details can drift. Keep query construction isolated and test the exact query
   fields/types required by this specification.
 
-A non-Linear implementation may change transport details, but the normalized outputs must match the
-domain model in Section 4.
+GitHub profile requirements for `tracker.kind == "github"`:
+
+- Default REST endpoint: `https://api.github.com`
+- Auth token sent in `Authorization` header
+- `tracker.plugin_config.owner` and `tracker.plugin_config.repo` are required
+- Candidate issue fetch uses repository issues APIs and must exclude pull requests from the
+  normalized issue set
+- Comment writes use the GitHub issue comments REST endpoints
+- Basic issue writes use the GitHub issues REST update endpoint
+- If blocker normalization is implemented, use GitHub issue dependencies APIs when available; if
+  not configured, `blocked_by` may be empty
+- `tracker.state_source.type == "issue_state"` supports only `open` / `closed`
+- Workflows that require more than two workflow states should use
+  `tracker.state_source.type == "project_v2_field"` backed by GitHub Projects v2 GraphQL fields
+  rather than overloading labels
+- If `project_v2_field` is used:
+  - `tracker.state_source.project_number` is required
+  - `tracker.state_source.field_name` is required
+  - the plugin should resolve and cache the project item ID and field option IDs needed for reads
+    and writes
+
+Jira Cloud profile requirements for `tracker.kind == "jira_cloud"`:
+
+- REST base URL comes from `tracker.plugin_config.site_url` (for example
+  `https://example.atlassian.net`)
+- Auth uses either Atlassian email + API token over basic auth or another documented Jira Cloud
+  auth mechanism
+- Candidate issue fetch uses Jira Cloud issue search APIs (typically JQL-backed)
+- `tracker.plugin_config.jql` is recommended when the workflow needs precise issue selection
+- If `tracker.plugin_config.project_key` is supplied without a full `jql`, the plugin may derive a
+  default JQL scoped to that project and the configured active/terminal states
+- Comment writes use the Jira issue comments REST endpoints
+- State updates should use Jira transition APIs rather than directly mutating `status`
+- Blockers should be normalized from issue links of the relevant blocker link types when available
+
+All provider profiles may change transport details internally, but the normalized outputs must match
+the domain model in Section 4.
 
 ### 11.3 Normalization Rules
 
@@ -1194,7 +1272,7 @@ Candidate issue normalization should produce fields listed in Section 4.1.1.
 Additional normalization details:
 
 - `labels` -> lowercase strings
-- `blocked_by` -> derived from inverse relations where relation type is `blocks`
+- `blocked_by` -> derived from provider dependency or link relations where available
 - `priority` -> integer only (non-integers become null)
 - `created_at` and `updated_at` -> parse ISO-8601 timestamps
 
@@ -1203,13 +1281,14 @@ Additional normalization details:
 Recommended error categories:
 
 - `unsupported_tracker_kind`
-- `missing_tracker_api_key`
-- `missing_tracker_project_slug`
-- `linear_api_request` (transport failures)
-- `linear_api_status` (non-200 HTTP)
-- `linear_graphql_errors`
-- `linear_unknown_payload`
-- `linear_missing_end_cursor` (pagination integrity error)
+- `missing_tracker_auth`
+- `missing_tracker_plugin_config`
+- `tracker_api_request` (transport failures)
+- `tracker_api_status` (non-2xx HTTP)
+- `tracker_provider_errors` (provider-declared application errors)
+- `tracker_unknown_payload`
+- `tracker_invalid_transition`
+- `tracker_pagination_error`
 
 Orchestrator behavior on tracker errors:
 
@@ -1226,8 +1305,8 @@ Symphony does not require first-class tracker write APIs in the orchestrator.
 - The service remains a scheduler/runner and tracker reader.
 - Workflow-specific success often means "reached the next handoff state" (for example
   `Human Review`) rather than tracker terminal state `Done`.
-- If the optional `linear_graphql` client-side tool extension is implemented, it is still part of
-  the agent toolchain rather than orchestrator business logic.
+- If the optional `tracker_api` client-side tool extension is implemented, it is still part of the
+  agent toolchain rather than orchestrator business logic.
 
 ## 12. Prompt Construction and Context Assembly
 
@@ -1537,7 +1616,7 @@ API design notes:
 1. `Workflow/Config Failures`
    - Missing `WORKFLOW.md`
    - Invalid YAML front matter
-   - Unsupported tracker kind or missing tracker credentials/project slug
+   - Unsupported tracker kind or missing tracker credentials/plugin config
    - Missing coding-agent executable
 
 2. `Workspace Failures`
@@ -1556,8 +1635,8 @@ API design notes:
 
 4. `Tracker Failures`
    - API transport errors
-   - Non-200 status
-   - GraphQL errors
+   - Non-2xx status
+   - Provider-declared API errors
    - malformed payloads
 
 5. `Observability Failures`
@@ -1675,10 +1754,10 @@ Possible hardening measures include:
   of running with a maximally permissive configuration.
 - Adding external isolation layers such as OS/container/VM sandboxing, network restrictions, or
   separate credentials beyond the built-in Codex policy controls.
-- Filtering which Linear issues, projects, teams, labels, or other tracker sources are eligible for
-  dispatch so untrusted or out-of-scope tasks do not automatically reach the agent.
-- Narrowing the optional `linear_graphql` tool so it can only read or mutate data inside the
-  intended project scope, rather than exposing general workspace-wide tracker access.
+- Filtering which tracker issues, projects, repositories, teams, labels, or JQL scopes are
+  eligible for dispatch so untrusted or out-of-scope tasks do not automatically reach the agent.
+- Narrowing the optional `tracker_api` tool so it can only read or mutate data inside the intended
+  project or repository scope, rather than exposing general workspace-wide tracker access.
 - Reducing the set of client-side tools, credentials, filesystem paths, and network destinations
   available to the agent to the minimum needed for the workflow.
 
@@ -1952,9 +2031,10 @@ Unless otherwise noted, Sections 17.1 through 17.7 are `Core Conformance`. Bulle
 - Invalid YAML front matter returns typed error
 - Front matter non-map returns typed error
 - Config defaults apply when optional values are missing
-- `tracker.kind` validation enforces currently supported kind (`linear`)
-- `tracker.api_key` works (including `$VAR` indirection)
-- `$VAR` resolution works for tracker API key and path values
+- `tracker.kind` validation enforces supported built-in or documented custom plugin kinds
+- `tracker.auth` works (including `$VAR` indirection)
+- Provider-specific `tracker.plugin_config` validation is enforced
+- `$VAR` resolution works for tracker auth fields and path values
 - `~` path expansion works
 - `codex.command` is preserved as a shell command string
 - Per-state concurrency override map normalizes state names and ignores invalid values
@@ -1979,15 +2059,18 @@ Unless otherwise noted, Sections 17.1 through 17.7 are `Core Conformance`. Bulle
 
 ### 17.3 Issue Tracker Client
 
-- Candidate issue fetch uses active states and project slug
+- Candidate issue fetch uses active states and the configured provider selection scope
 - Linear query uses the specified project filter field (`slugId`)
+- GitHub candidate issue fetch excludes pull requests from the normalized issue set
+- GitHub provider supports either `issue_state` or `project_v2_field` as the configured state source
+- Jira Cloud provider supports JQL-backed issue search
 - Empty `fetch_issues_by_states([])` returns empty without API call
 - Pagination preserves order across multiple pages
-- Blockers are normalized from inverse relations of type `blocks`
+- Blockers are normalized from provider dependencies or link relations where configured
 - Labels are normalized to lowercase
 - Issue state refresh by ID returns minimal normalized issues
-- Issue state refresh query uses GraphQL ID typing (`[ID!]`) as specified in Section 11.2
-- Error mapping for request errors, non-200, GraphQL errors, malformed payloads
+- Issue state refresh query uses provider-appropriate issue IDs/keys as specified in Section 11.2
+- Error mapping for request errors, non-2xx, provider API errors, malformed payloads
 
 ### 17.4 Orchestrator Dispatch, Reconciliation, and Retry
 
@@ -2030,10 +2113,10 @@ Unless otherwise noted, Sections 17.1 through 17.7 are `Core Conformance`. Bulle
   telemetry are accepted when they preserve the same logical meaning
 - If optional client-side tools are implemented, the startup handshake advertises the supported tool
   specs required for discovery by the targeted app-server version
-- If the optional `linear_graphql` client-side tool extension is implemented:
+- If the optional `tracker_api` client-side tool extension is implemented:
   - the tool is advertised to the session
-  - valid `query` / `variables` inputs execute against configured Linear auth
-  - top-level GraphQL `errors` produce `success=false` while preserving the GraphQL body
+  - valid operations execute against the configured tracker auth
+  - provider-declared API errors produce `success=false` while preserving the provider response body
   - invalid arguments, missing auth, and transport failures return structured failure payloads
   - unsupported tool names still fail without stalling the session
 
@@ -2062,8 +2145,9 @@ Unless otherwise noted, Sections 17.1 through 17.7 are `Core Conformance`. Bulle
 These checks are recommended for production readiness and may be skipped in CI when credentials,
 network access, or external service permissions are unavailable.
 
-- A real tracker smoke test can be run with valid credentials supplied by `LINEAR_API_KEY` or a
-  documented local bootstrap mechanism (for example `~/.linear_api_key`).
+- A real tracker smoke test can be run with valid credentials supplied by the selected provider
+  bootstrap mechanism (for example `LINEAR_API_KEY`, `GITHUB_TOKEN`, or Jira Cloud email/API-token
+  env vars).
 - Real integration tests should use isolated test identifiers/workspaces and clean up tracker
   artifacts when practical.
 - A skipped real-integration test should be reported as skipped, not silently treated as passed.
@@ -2103,14 +2187,15 @@ Use the same validation profiles as Section 17:
 
 - Optional HTTP server honors CLI `--port` over `server.port`, uses a safe default bind host, and
   exposes the baseline endpoints/error semantics in Section 13.7 if shipped.
-- Optional `linear_graphql` client-side tool extension exposes raw Linear GraphQL access through the
-  app-server session using configured Symphony auth.
+- Optional `tracker_api` client-side tool extension exposes limited provider-aware tracker access
+  through the app-server session using configured Symphony auth.
 - TODO: Persist retry queue and session metadata across process restarts.
 - TODO: Make observability settings configurable in workflow front matter without prescribing UI
   implementation details.
 - TODO: Add first-class tracker write APIs (comments/state transitions) in the orchestrator instead
   of only via agent tools.
-- TODO: Add pluggable issue tracker adapters beyond Linear.
+- TODO: Add a documented plugin-loading mechanism for third-party tracker adapters beyond the built-in
+  `linear`, `github`, and `jira_cloud` profiles.
 
 ### 18.3 Operational Validation Before Production (Recommended)
 
@@ -2173,3 +2258,114 @@ orchestrator but executes worker runs on one or more remote hosts over SSH.
 - Cleanup and observability:
   - Operators need to know which host owns a run, where its workspace lives, and whether cleanup
     happened on the right machine.
+
+## Appendix B. Tracker Plugin Configuration Examples
+
+These examples illustrate the intended front-matter shape for pluggable tracker configuration. They
+are specification examples, not a guarantee that every current reference implementation already
+parses every field shown below.
+
+### B.1 Linear
+
+```yaml
+tracker:
+  kind: linear
+  auth:
+    type: bearer
+    token: $LINEAR_API_KEY
+  plugin_config:
+    project_slug: symphony-0c79b11b75ea
+    team_key: ENG
+```
+
+### B.2 GitHub Issues (Open / Closed Only)
+
+Use this profile only when `open` / `closed` is enough for the workflow state machine.
+
+```yaml
+tracker:
+  kind: github
+  endpoint: https://api.github.com
+  auth:
+    type: bearer
+    token: $GITHUB_TOKEN
+  plugin_config:
+    owner: openai
+    repo: symphony
+    labels:
+      - symphony
+    assignee: "@me"
+  state_source:
+    type: issue_state
+  active_states:
+    - open
+  terminal_states:
+    - closed
+```
+
+### B.3 GitHub Issues with Projects v2 Workflow State
+
+Use this profile when the workflow needs states such as `Todo`, `In Progress`, `Human Review`, or
+`Merging`.
+
+```yaml
+tracker:
+  kind: github
+  endpoint: https://api.github.com
+  auth:
+    type: bearer
+    token: $GITHUB_TOKEN
+  plugin_config:
+    owner: openai
+    repo: symphony
+    labels:
+      - symphony
+  state_source:
+    type: project_v2_field
+    project_number: 7
+    field_name: Status
+  transition_map:
+    Todo:
+      option_name: Todo
+    In Progress:
+      option_name: In Progress
+    Human Review:
+      option_name: Human Review
+    Merging:
+      option_name: Merging
+    Rework:
+      option_name: Rework
+    Done:
+      option_name: Done
+  active_states:
+    - Todo
+    - In Progress
+    - Merging
+    - Rework
+  terminal_states:
+    - Done
+```
+
+### B.4 Jira Cloud
+
+```yaml
+tracker:
+  kind: jira_cloud
+  auth:
+    type: basic
+    username: $JIRA_EMAIL
+    password: $JIRA_API_TOKEN
+  plugin_config:
+    site_url: https://example.atlassian.net
+    project_key: ENG
+    jql: project = ENG AND labels = symphony ORDER BY priority DESC, created ASC
+  transition_map:
+    Todo:
+      transition_name: To Do
+    In Progress:
+      transition_name: In Progress
+    Human Review:
+      transition_name: In Review
+    Done:
+      transition_name: Done
+```

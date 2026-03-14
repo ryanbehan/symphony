@@ -46,10 +46,11 @@ defmodule SymphonyElixir.Config.Schema do
 
     embedded_schema do
       field(:kind, :string)
-      field(:endpoint, :string, default: "https://api.linear.app/graphql")
+      field(:endpoint, :string)
       field(:api_key, :string)
       field(:project_slug, :string)
       field(:assignee, :string)
+      field(:plugin_config, :map, default: %{})
       field(:active_states, {:array, :string}, default: ["Todo", "In Progress"])
       field(:terminal_states, {:array, :string}, default: ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"])
     end
@@ -59,7 +60,7 @@ defmodule SymphonyElixir.Config.Schema do
       schema
       |> cast(
         attrs,
-        [:kind, :endpoint, :api_key, :project_slug, :assignee, :active_states, :terminal_states],
+        [:kind, :endpoint, :api_key, :project_slug, :assignee, :plugin_config, :active_states, :terminal_states],
         empty_values: []
       )
     end
@@ -366,10 +367,30 @@ defmodule SymphonyElixir.Config.Schema do
   end
 
   defp finalize_settings(settings) do
+    tracker_endpoint_default =
+      case settings.tracker.kind do
+        "github" -> "https://api.github.com"
+        _ -> "https://api.linear.app/graphql"
+      end
+
+    tracker_api_key_env =
+      case settings.tracker.kind do
+        "github" -> System.get_env("GITHUB_TOKEN")
+        _ -> System.get_env("LINEAR_API_KEY")
+      end
+
+    tracker_assignee_env =
+      case settings.tracker.kind do
+        "github" -> System.get_env("GITHUB_ASSIGNEE")
+        _ -> System.get_env("LINEAR_ASSIGNEE")
+      end
+
     tracker = %{
       settings.tracker
-      | api_key: resolve_secret_setting(settings.tracker.api_key, System.get_env("LINEAR_API_KEY")),
-        assignee: resolve_secret_setting(settings.tracker.assignee, System.get_env("LINEAR_ASSIGNEE"))
+      | endpoint: settings.tracker.endpoint || tracker_endpoint_default,
+        api_key: resolve_secret_setting(settings.tracker.api_key, tracker_api_key_env),
+        assignee: resolve_secret_setting(settings.tracker.assignee, tracker_assignee_env),
+        plugin_config: normalize_optional_map(settings.tracker.plugin_config) || %{}
     }
 
     workspace = %{

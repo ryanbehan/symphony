@@ -393,23 +393,19 @@ defmodule SymphonyElixir.StatusDashboard do
   end
 
   defp format_project_link_lines do
-    project_part =
-      case Config.settings!().tracker.project_slug do
-        project_slug when is_binary(project_slug) and project_slug != "" ->
-          colorize(linear_project_url(project_slug), @ansi_cyan)
-
-        _ ->
-          colorize("n/a", @ansi_gray)
-      end
-
-    project_line = colorize("│ Project: ", @ansi_bold) <> project_part
+    tracker_line =
+      colorize("│ Tracker: ", @ansi_bold) <>
+        case tracker_url() do
+          url when is_binary(url) -> colorize(url, @ansi_cyan)
+          _ -> colorize("n/a", @ansi_gray)
+        end
 
     case dashboard_url() do
       url when is_binary(url) ->
-        [project_line, colorize("│ Dashboard: ", @ansi_bold) <> colorize(url, @ansi_cyan)]
+        [tracker_line, colorize("│ Dashboard: ", @ansi_bold) <> colorize(url, @ansi_cyan)]
 
       _ ->
-        [project_line]
+        [tracker_line]
     end
   end
 
@@ -427,7 +423,29 @@ defmodule SymphonyElixir.StatusDashboard do
     colorize("│ Next refresh: ", @ansi_bold) <> colorize("n/a", @ansi_gray)
   end
 
-  defp linear_project_url(project_slug), do: "https://linear.app/project/#{project_slug}/issues"
+  defp tracker_url do
+    tracker = Config.settings!().tracker
+
+    case tracker.kind do
+      "github" ->
+        with %{} = plugin_config <- tracker.plugin_config,
+             owner when is_binary(owner) and owner != "" <- Map.get(plugin_config, "owner"),
+             repo when is_binary(repo) and repo != "" <- Map.get(plugin_config, "repo") do
+          "https://github.com/#{owner}/#{repo}/issues"
+        else
+          _ -> nil
+        end
+
+      _ ->
+        case tracker.project_slug do
+          project_slug when is_binary(project_slug) and project_slug != "" ->
+            "https://linear.app/project/#{project_slug}/issues"
+
+          _ ->
+            nil
+        end
+    end
+  end
 
   defp dashboard_url do
     dashboard_url(Config.settings!().server.host, Config.server_port(), HttpServer.bound_port())
@@ -634,8 +652,13 @@ defmodule SymphonyElixir.StatusDashboard do
 
   @doc false
   @spec format_running_summary_for_test(map(), integer() | nil) :: String.t()
-  def format_running_summary_for_test(running_entry, terminal_columns \\ nil),
-    do: format_running_summary(running_entry, running_event_width(terminal_columns))
+  def format_running_summary_for_test(running_entry, terminal_columns \\ nil) do
+    terminal_columns =
+      terminal_columns ||
+        fixed_running_width() + @running_row_chrome_width + @running_event_default_width
+
+    format_running_summary(running_entry, running_event_width(terminal_columns))
+  end
 
   @doc false
   @spec format_tps_for_test(number()) :: String.t()

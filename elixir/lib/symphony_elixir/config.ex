@@ -7,7 +7,7 @@ defmodule SymphonyElixir.Config do
   alias SymphonyElixir.Workflow
 
   @default_prompt_template """
-  You are working on a Linear issue.
+  You are working on an issue.
 
   Identifier: {{ issue.identifier }}
   Title: {{ issue.title }}
@@ -115,23 +115,81 @@ defmodule SymphonyElixir.Config do
   end
 
   defp validate_semantics(settings) do
-    cond do
-      is_nil(settings.tracker.kind) ->
+    case settings.tracker.kind do
+      nil ->
         {:error, :missing_tracker_kind}
 
-      settings.tracker.kind not in ["linear", "memory"] ->
-        {:error, {:unsupported_tracker_kind, settings.tracker.kind}}
+      kind when kind not in ["linear", "github", "memory"] ->
+        {:error, {:unsupported_tracker_kind, kind}}
 
-      settings.tracker.kind == "linear" and not is_binary(settings.tracker.api_key) ->
+      "linear" ->
+        validate_linear_tracker(settings)
+
+      "github" ->
+        validate_github_tracker(settings)
+
+      "memory" ->
+        :ok
+    end
+  end
+
+  defp validate_linear_tracker(settings) do
+    cond do
+      not is_binary(settings.tracker.api_key) ->
         {:error, :missing_linear_api_token}
 
-      settings.tracker.kind == "linear" and not is_binary(settings.tracker.project_slug) ->
+      not is_binary(settings.tracker.project_slug) ->
         {:error, :missing_linear_project_slug}
 
       true ->
         :ok
     end
   end
+
+  defp validate_github_tracker(settings) do
+    cond do
+      not is_binary(settings.tracker.api_key) ->
+        {:error, :missing_github_api_token}
+
+      not is_binary(github_plugin_value(settings, "owner")) ->
+        {:error, :missing_github_repo_owner}
+
+      not is_binary(github_plugin_value(settings, "repo")) ->
+        {:error, :missing_github_repo_name}
+
+      not valid_github_state_names?(settings.tracker.active_states) ->
+        {:error, :invalid_github_active_states}
+
+      not valid_github_state_names?(settings.tracker.terminal_states) ->
+        {:error, :invalid_github_terminal_states}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp github_plugin_value(settings, key) do
+    case settings.tracker.plugin_config do
+      %{} = plugin_config ->
+        value = Map.get(plugin_config, key)
+        if is_binary(value) and String.trim(value) != "", do: value, else: nil
+
+      _ ->
+        nil
+    end
+  end
+
+  defp valid_github_state_names?(states) when is_list(states) do
+    Enum.all?(states, fn
+      state when is_binary(state) ->
+        String.downcase(String.trim(state)) in ["open", "closed"]
+
+      _ ->
+        false
+    end)
+  end
+
+  defp valid_github_state_names?(_states), do: false
 
   defp format_config_error(reason) do
     case reason do

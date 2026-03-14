@@ -88,6 +88,75 @@ defmodule SymphonyElixir.CoreTest do
     assert {:error, {:unsupported_tracker_kind, "123"}} = Config.validate!()
   end
 
+  test "github tracker validation requires token, owner, repo, and open/closed states" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "github",
+      tracker_api_token: nil,
+      tracker_project_slug: nil,
+      tracker_plugin_config: %{"owner" => "openai", "repo" => "symphony"},
+      tracker_active_states: ["open"],
+      tracker_terminal_states: ["closed"]
+    )
+
+    assert {:error, :missing_github_api_token} = Config.validate!()
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "github",
+      tracker_api_token: "github-token",
+      tracker_project_slug: nil,
+      tracker_plugin_config: %{"repo" => "symphony"},
+      tracker_active_states: ["open"],
+      tracker_terminal_states: ["closed"]
+    )
+
+    assert {:error, :missing_github_repo_owner} = Config.validate!()
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "github",
+      tracker_api_token: "github-token",
+      tracker_project_slug: nil,
+      tracker_plugin_config: %{"owner" => "openai"},
+      tracker_active_states: ["open"],
+      tracker_terminal_states: ["closed"]
+    )
+
+    assert {:error, :missing_github_repo_name} = Config.validate!()
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "github",
+      tracker_api_token: "github-token",
+      tracker_project_slug: nil,
+      tracker_plugin_config: %{"owner" => "openai", "repo" => "symphony"},
+      tracker_active_states: ["Todo"],
+      tracker_terminal_states: ["closed"]
+    )
+
+    assert {:error, :invalid_github_active_states} = Config.validate!()
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "github",
+      tracker_api_token: "github-token",
+      tracker_project_slug: nil,
+      tracker_plugin_config: %{"owner" => "openai", "repo" => "symphony"},
+      tracker_active_states: ["open"],
+      tracker_terminal_states: ["Done"]
+    )
+
+    assert {:error, :invalid_github_terminal_states} = Config.validate!()
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "github",
+      tracker_api_token: "github-token",
+      tracker_project_slug: nil,
+      tracker_plugin_config: %{"owner" => "openai", "repo" => "symphony"},
+      tracker_active_states: ["open"],
+      tracker_terminal_states: ["closed"]
+    )
+
+    assert :ok = Config.validate!()
+    assert Config.settings!().tracker.endpoint == "https://api.github.com"
+  end
+
   test "current WORKFLOW.md file is valid and complete" do
     original_workflow_path = Workflow.workflow_file_path()
     on_exit(fn -> Workflow.set_workflow_file_path(original_workflow_path) end)
@@ -147,6 +216,25 @@ defmodule SymphonyElixir.CoreTest do
     )
 
     assert Config.settings!().tracker.assignee == env_assignee
+  end
+
+  test "github api token resolves from GITHUB_TOKEN env var" do
+    previous_github_token = System.get_env("GITHUB_TOKEN")
+
+    on_exit(fn -> restore_env("GITHUB_TOKEN", previous_github_token) end)
+    System.put_env("GITHUB_TOKEN", "test-github-token")
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "github",
+      tracker_api_token: nil,
+      tracker_project_slug: nil,
+      tracker_plugin_config: %{"owner" => "openai", "repo" => "symphony"},
+      tracker_active_states: ["open"],
+      tracker_terminal_states: ["closed"]
+    )
+
+    assert Config.settings!().tracker.api_key == "test-github-token"
+    assert :ok = Config.validate!()
   end
 
   test "workflow file path defaults to WORKFLOW.md in the current working directory when app env is unset" do
@@ -883,7 +971,7 @@ defmodule SymphonyElixir.CoreTest do
 
     prompt = PromptBuilder.build_prompt(issue)
 
-    assert prompt =~ "You are working on a Linear issue."
+    assert prompt =~ "You are working on an issue."
     assert prompt =~ "Identifier: MT-777"
     assert prompt =~ "Title: Make fallback prompt useful"
     assert prompt =~ "Body:"

@@ -13,15 +13,15 @@ This directory contains the current Elixir/OTP implementation of Symphony, based
 
 ## How it works
 
-1. Polls Linear for candidate work
+1. Polls the configured tracker for candidate work (`linear` or `github`)
 2. Creates a workspace per issue
 3. Launches Codex in [App Server mode](https://developers.openai.com/codex/app-server/) inside the
    workspace
 4. Sends a workflow prompt to Codex
 5. Keeps Codex working on the issue until the work is done
 
-During app-server sessions, Symphony also serves a client-side `linear_graphql` tool so that repo
-skills can make raw Linear GraphQL calls.
+During app-server sessions, Symphony also serves a client-side `linear_graphql` tool when Linear is
+the active tracker so that repo skills can make raw Linear GraphQL calls.
 
 If a claimed issue moves to a terminal state (`Done`, `Closed`, `Cancelled`, or `Duplicate`),
 Symphony stops the active agent for that issue and cleans up matching workspaces.
@@ -30,18 +30,23 @@ Symphony stops the active agent for that issue and cleans up matching workspaces
 
 1. Make sure your codebase is set up to work well with agents: see
    [Harness engineering](https://openai.com/index/harness-engineering/).
-2. Get a new personal token in Linear via Settings → Security & access → Personal API keys, and
-   set it as the `LINEAR_API_KEY` environment variable.
+2. Configure tracker auth:
+   - Linear: get a personal token via Settings → Security & access → Personal API keys, and set
+     `LINEAR_API_KEY`.
+   - GitHub Issues: create a token with repo issue read/write access and set `GITHUB_TOKEN`.
 3. Copy this directory's `WORKFLOW.md` to your repo.
 4. Optionally copy the `commit`, `push`, `pull`, `land`, and `linear` skills to your repo.
    - The `linear` skill expects Symphony's `linear_graphql` app-server tool for raw Linear GraphQL
      operations such as comment editing or upload flows.
 5. Customize the copied `WORKFLOW.md` file for your project.
-   - To get your project's slug, right-click the project and copy its URL. The slug is part of the
-     URL.
-   - When creating a workflow based on this repo, note that it depends on non-standard Linear
-     issue statuses: "Rework", "Human Review", and "Merging". You can customize them in
-     Team Settings → Workflow in Linear.
+   - Linear: to get your project's slug, right-click the project and copy its URL. The slug is part
+     of the URL.
+   - GitHub: set `tracker.kind: github`, `tracker.plugin_config.owner`, and
+     `tracker.plugin_config.repo`.
+   - The current GitHub implementation uses native issue state only, so `tracker.active_states` and
+     `tracker.terminal_states` must use `open` / `closed`.
+   - The sample workflow in this repo still assumes Linear-specific richer statuses such as
+     `Rework`, `Human Review`, and `Merging`.
 6. Follow the instructions below to install the required runtime dependencies and start the service.
 
 ## Prerequisites
@@ -89,6 +94,7 @@ Minimal example:
 ---
 tracker:
   kind: linear
+  plugin_config: {}
   project_slug: "..."
 workspace:
   root: ~/code/workspaces
@@ -128,6 +134,10 @@ Notes:
 - If a hook needs `mise exec` inside a freshly cloned workspace, trust the repo config and fetch
   the project dependencies in `hooks.after_create` before invoking `mise` later from other hooks.
 - `tracker.api_key` reads from `LINEAR_API_KEY` when unset or when value is `$LINEAR_API_KEY`.
+- For `tracker.kind: github`, `tracker.api_key` reads from `GITHUB_TOKEN` when unset or when value
+  is `$GITHUB_TOKEN`.
+- For `tracker.kind: github`, set `tracker.plugin_config.owner` / `repo` and use `open` / `closed`
+  issue states.
 - For path values, `~` is expanded to the home directory.
 - For env-backed path values, use `$VAR`. `workspace.root` resolves `$VAR` before path handling,
   while `codex.command` stays a shell command string and any `$VAR` expansion there happens in the

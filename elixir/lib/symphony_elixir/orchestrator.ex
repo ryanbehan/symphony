@@ -1,6 +1,6 @@
 defmodule SymphonyElixir.Orchestrator do
   @moduledoc """
-  Polls Linear and dispatches repository copies to Codex-backed workers.
+  Polls the configured tracker and dispatches repository copies to Codex-backed workers.
   """
 
   use GenServer
@@ -237,6 +237,26 @@ defmodule SymphonyElixir.Orchestrator do
         Logger.error("Linear project slug missing in WORKFLOW.md")
         state
 
+      {:error, :missing_github_api_token} ->
+        Logger.error("GitHub API token missing in WORKFLOW.md")
+        state
+
+      {:error, :missing_github_repo_owner} ->
+        Logger.error("GitHub repo owner missing in WORKFLOW.md")
+        state
+
+      {:error, :missing_github_repo_name} ->
+        Logger.error("GitHub repo name missing in WORKFLOW.md")
+        state
+
+      {:error, :invalid_github_active_states} ->
+        Logger.error("GitHub active_states must contain only open/closed in WORKFLOW.md")
+        state
+
+      {:error, :invalid_github_terminal_states} ->
+        Logger.error("GitHub terminal_states must contain only open/closed in WORKFLOW.md")
+        state
+
       {:error, :missing_tracker_kind} ->
         Logger.error("Tracker kind missing in WORKFLOW.md")
 
@@ -264,7 +284,7 @@ defmodule SymphonyElixir.Orchestrator do
         state
 
       {:error, reason} ->
-        Logger.error("Failed to fetch from Linear: #{inspect(reason)}")
+        Logger.error("Failed to fetch from tracker: #{inspect(reason)}")
         state
 
       false ->
@@ -505,12 +525,18 @@ defmodule SymphonyElixir.Orchestrator do
   defp last_activity_timestamp(_running_entry), do: nil
 
   defp terminate_task(pid) when is_pid(pid) do
-    case Task.Supervisor.terminate_child(SymphonyElixir.TaskSupervisor, pid) do
-      :ok ->
-        :ok
-
-      {:error, :not_found} ->
+    case Process.whereis(SymphonyElixir.TaskSupervisor) do
+      nil ->
         Process.exit(pid, :shutdown)
+
+      _supervisor ->
+        case Task.Supervisor.terminate_child(SymphonyElixir.TaskSupervisor, pid) do
+          :ok ->
+            :ok
+
+          {:error, :not_found} ->
+            Process.exit(pid, :shutdown)
+        end
     end
   end
 
